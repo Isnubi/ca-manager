@@ -1,12 +1,17 @@
+import logging
 import time
 from urllib.parse import urlparse
 
 import pyotp
-from flask import Blueprint, render_template, redirect, url_for, request, flash, session
+from authlib.integrations.base_client import OAuthError
+from flask import Blueprint, abort, render_template, redirect, url_for, request, flash, session
 from flask_login import login_user, logout_user, login_required, current_user
 from werkzeug.security import check_password_hash, generate_password_hash
 from app import db
 from app.models import User, AuditLog
+from app.blueprints.utils import oidc
+
+logger = logging.getLogger(__name__)
 
 auth_bp = Blueprint('auth', __name__)
 
@@ -90,7 +95,10 @@ def login():
         return redirect(url_for('ca.dashboard'))
 
     error = None
-    if request.method == 'POST':
+    password_enabled = not oidc.get_config().disable_password_login
+    if request.method == 'POST' and not password_enabled:
+        error = 'Password sign-in is disabled. Use single sign-on.'
+    elif request.method == 'POST':
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
         user = User.query.filter_by(username=username).first()
@@ -117,7 +125,78 @@ def login():
             db.session.commit()
             error = _locked_error() if user.is_locked else 'Invalid username or password.'
 
-    return render_template('auth/login.html', error=error)
+    return render_template('auth/login.html', error=error,
+                           next_url=safe_next_url(request.args.get('next')))
+
+
+@auth_bp.route('/login/sso')
+def oidc_login():
+    client = oidc.get_client()
+    if client is None:
+        abort(404)
+    if current_user.is_authenticated:
+        return redirect(url_for('ca.dashboard'))
+    session['_sso_next'] = safe_next_url(request.args.get('next'))
+    redirect_uri = oidc.get_config().redirect_uri or url_for('auth.oidc_callback', _external=True)
+    try:
+        return client.authorize_redirect(redirect_uri)
+    except Exception:
+        logger.exception('Could not start the SSO login')
+        flash('The single sign-on provider is unreachable. Please try again later.', 'danger')
+        return redirect(url_for('auth.login'))
+
+
+def _fetch_claims(client):
+    """Exchange the authorization code and return the verified user claims."""
+    token = client.authorize_access_token()
+    claims = dict(token.get('userinfo') or {})
+    if not claims.get('sub'):
+        raise OAuthError(description='The ID token is missing.')
+    # Some providers only put profile claims (e.g. groups) in the userinfo
+    # response, not in the ID token.
+    if client.load_server_metadata().get('userinfo_endpoint'):
+        try:
+            extra = client.userinfo(token=token)
+        except Exception:
+            logger.warning('Could not fetch the OIDC userinfo endpoint', exc_info=True)
+        else:
+            if str(extra.get('sub')) == str(claims['sub']):
+                for key, value in extra.items():
+                    claims.setdefault(key, value)
+    return token, claims
+
+
+@auth_bp.route('/login/sso/callback')
+def oidc_callback():
+    client = oidc.get_client()
+    if client is None:
+        abort(404)
+    next_url = safe_next_url(session.pop('_sso_next', None))
+    try:
+        token, claims = _fetch_claims(client)
+    except OAuthError as e:
+        logger.warning('SSO login failed: %s', e)
+        flash(f'Single sign-on failed: {e.description or e.error}', 'danger')
+        return redirect(url_for('auth.login'))
+    except Exception:
+        logger.exception('SSO login failed')
+        flash('Single sign-on failed. Please try again.', 'danger')
+        return redirect(url_for('auth.login'))
+
+    try:
+        user, _created = oidc.provision_user(claims)
+    except oidc.SSODenied as e:
+        db.session.rollback()
+        flash(str(e), 'danger')
+        return redirect(url_for('auth.login'))
+
+    _clear_pending_totp()
+    # The identity provider is responsible for multi-factor authentication.
+    user.register_success()
+    db.session.commit()
+    login_user(user, remember=True)
+    session['_sso_id_token'] = token.get('id_token')
+    return redirect(next_url or url_for('ca.dashboard'))
 
 
 def _clear_pending_totp():
@@ -167,5 +246,16 @@ def totp_verify():
 @auth_bp.route('/logout', methods=['POST'])
 @login_required
 def logout():
+    id_token = session.pop('_sso_id_token', None)
     logout_user()
+    client = oidc.get_client()
+    if id_token and client is not None and oidc.get_config().logout_from_provider:
+        try:
+            if client.load_server_metadata().get('end_session_endpoint'):
+                return client.logout_redirect(
+                    post_logout_redirect_uri=oidc.external_url(url_for('auth.login')),
+                    id_token_hint=id_token,
+                )
+        except Exception:
+            logger.warning('Could not sign out from the SSO provider', exc_info=True)
     return redirect(url_for('auth.login'))

@@ -9,3 +9,5 @@ pyotp
 qrcode
 APScheduler>=3.10.0
 Flask-WTF==1.2.2
+Authlib==1.9.11
+requests==2.34.2

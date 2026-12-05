@@ -12,6 +12,7 @@ A self-hosted private Certificate Authority manager built with Flask. Issue, ren
 - **PKCS#12 export** — bundled cert + key + CA (`.p12`, no password)
 - **Role-based access** — admin, operator (can issue/renew), viewer (read-only)
 - **Two-factor authentication** — TOTP per user (optional)
+- **Single sign-on** — OpenID Connect login (authentik, Keycloak, Authelia, …) with group-to-role mapping
 - **Audit log** — track all important actions
 - **Dashboard search** — filter certificates by domain or status
 
@@ -50,6 +51,64 @@ CA subject fields (Country, Org, etc.) are configurable in the Settings page aft
 - Domains and SANs must be plain hostnames (optionally `*.` wildcard) or IP addresses.
 - After 5 failed password or TOTP attempts an account is locked for 15 minutes.
 - Changing a password or TOTP setting signs the user out of every other session.
+
+## Single sign-on (OpenID Connect)
+
+CA Manager can sign users in through any OpenID Connect provider. SSO is enabled when
+`OIDC_ISSUER` (or `OIDC_DISCOVERY_URL`) and `OIDC_CLIENT_ID` are set; a **Sign in with …**
+button then appears on the login page. The flow uses the authorization code grant with PKCE,
+and ID tokens are verified (signature, issuer, audience, nonce) against the provider's keys.
+
+### authentik example
+
+1. In authentik, **Applications → Providers → Create → OAuth2/OpenID Provider**:
+   - Client type: *Confidential*
+   - Redirect URIs: `https://ca.example.com/login/sso/callback` (strict)
+   - Scopes: keep `openid`, `email`, `profile` (the `profile` scope includes `groups`)
+   - Signing key: select a certificate (RS256)
+2. Create an **Application** using this provider (slug e.g. `ca-manager`). Optionally bind
+   groups or policies to it to restrict who can log in.
+3. Configure CA Manager:
+
+```env
+OIDC_ISSUER=https://authentik.example.com/application/o/ca-manager/
+OIDC_CLIENT_ID=<client id>
+OIDC_CLIENT_SECRET=<client secret>
+OIDC_REDIRECT_URI=https://ca.example.com/login/sso/callback
+OIDC_PROVIDER_NAME=authentik
+OIDC_ADMIN_GROUPS=ca-admins
+OIDC_OPERATOR_GROUPS=ca-operators
+```
+
+Set the provider's **Post logout redirect URI** to `https://ca.example.com/login` so that
+signing out of CA Manager also ends the authentik session and comes back to the login page.
+
+### Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `OIDC_ISSUER` | — | Issuer URL; discovery is read from `<issuer>/.well-known/openid-configuration`. |
+| `OIDC_DISCOVERY_URL` | — | Full discovery URL, if it does not follow the pattern above. |
+| `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | — | Client credentials. Without a secret the client is treated as public (PKCE only). |
+| `OIDC_REDIRECT_URI` | derived from the request | Set it when running behind a reverse proxy, e.g. `https://ca.example.com/login/sso/callback`. |
+| `OIDC_SCOPES` | `openid profile email` | Requested scopes (`openid` is always added). |
+| `OIDC_PROVIDER_NAME` | `SSO` | Label of the login button. |
+| `OIDC_USERNAME_CLAIM` | `preferred_username` | Claim used as the username (falls back to `email`, then `sub`). |
+| `OIDC_GROUPS_CLAIM` | `groups` | Claim holding the user's groups. |
+| `OIDC_ADMIN_GROUPS` / `OIDC_OPERATOR_GROUPS` / `OIDC_VIEWER_GROUPS` | — | Comma-separated groups mapped to roles. When any is set, the role is synced from the groups at every SSO login (highest role wins). |
+| `OIDC_DEFAULT_ROLE` | `viewer` | Role for users in none of the mapped groups (or for every new user without group mapping). `none` refuses them. |
+| `OIDC_AUTO_CREATE` | `true` | Create local accounts on first SSO login. When `false`, only already-linked accounts can sign in. |
+| `OIDC_LINK_EXISTING_USERS` | `false` | Link an SSO identity to an existing local account with the same username on first login. Only enable it if usernames at the provider cannot be chosen by users. |
+| `OIDC_DISABLE_PASSWORD_LOGIN` | `false` | Hide the password form and refuse password logins. |
+| `OIDC_LOGOUT_FROM_PROVIDER` | `true` | On logout, also end the session at the provider (RP-initiated logout) when it supports it. |
+
+Notes:
+
+- Accounts are matched by the provider's `sub` claim. Accounts created by SSO have no local
+  password (an admin can set one from **Users**) and show an **SSO** badge.
+- On a fresh install, the setup page also offers SSO: the first account to sign in becomes admin.
+- Local TOTP is not asked for SSO logins — configure MFA in your identity provider.
+- The API keeps using `X-API-Key` authentication.
 
 ## Development
 

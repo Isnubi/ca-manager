@@ -92,6 +92,9 @@ def create_app(test_config=None):
     db.init_app(app)
     csrf.init_app(app)
 
+    from app.blueprints.utils.oidc import init_oidc
+    init_oidc(app)
+
     login_manager.init_app(app)
     login_manager.login_view = 'auth.login'
     login_manager.login_message_category = 'warning'
@@ -106,7 +109,8 @@ def create_app(test_config=None):
 
     @app.before_request
     def check_first_run():
-        exempt = {'auth.setup', 'auth.login', 'auth.totp_verify', 'static'}
+        exempt = {'auth.setup', 'auth.login', 'auth.totp_verify',
+                  'auth.oidc_login', 'auth.oidc_callback', 'static'}
         if request.endpoint and request.endpoint not in exempt:
             if not db.session.query(User).count():
                 return redirect(url_for('auth.setup'))
@@ -121,6 +125,13 @@ def create_app(test_config=None):
             response.headers['Cache-Control'] = 'no-store'
             response.headers['Pragma'] = 'no-cache'
         return response
+
+    @app.context_processor
+    def inject_oidc():
+        cfg = app.config['OIDC']
+        return {'oidc_enabled': cfg.enabled,
+                'oidc_provider_name': cfg.provider_name,
+                'password_login_enabled': not cfg.disable_password_login}
 
     from app.blueprints.auth import auth_bp
     from app.blueprints.ca import ca_bp
@@ -161,6 +172,9 @@ def _migrate():
             'ALTER TABLE user ADD COLUMN failed_login_count INTEGER NOT NULL DEFAULT 0',
             'ALTER TABLE user ADD COLUMN locked_until DATETIME',
             'ALTER TABLE user ADD COLUMN totp_last_step INTEGER',
+            'ALTER TABLE user ADD COLUMN oidc_sub VARCHAR(255)',
+            # SQLite cannot add a UNIQUE column; enforce it with an index.
+            'CREATE UNIQUE INDEX IF NOT EXISTS ix_user_oidc_sub ON user (oidc_sub)',
             'ALTER TABLE certificate ADD COLUMN sans VARCHAR(1000)',
             'ALTER TABLE certificate ADD COLUMN notes VARCHAR(500)',
             'ALTER TABLE certificate_history ADD COLUMN revoked_at DATETIME',

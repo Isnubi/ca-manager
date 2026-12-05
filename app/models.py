@@ -23,8 +23,13 @@ class User(UserMixin, db.Model):
     failed_login_count = db.Column(db.Integer, nullable=False, default=0)
     locked_until = db.Column(db.DateTime, nullable=True)
     totp_last_step = db.Column(db.Integer, nullable=True)
+    # Subject ("sub" claim) of the linked OpenID Connect identity, if any.
+    oidc_sub = db.Column(db.String(255), nullable=True, index=True, unique=True)
 
     MAX_FAILED_LOGINS = 5
+    # Stored instead of a hash for accounts created through SSO: it matches no
+    # password, so they cannot sign in with the login form.
+    NO_PASSWORD = '!sso'
     LOCKOUT_MINUTES = 15
 
     def get_id(self):
@@ -40,7 +45,17 @@ class User(UserMixin, db.Model):
         self.rotate_session_token()
 
     def check_password(self, password):
+        if not self.has_password:
+            return False
         return check_password_hash(self.password_hash, password)
+
+    @property
+    def has_password(self):
+        return bool(self.password_hash) and self.password_hash != self.NO_PASSWORD
+
+    @property
+    def is_sso(self):
+        return self.oidc_sub is not None
 
     @property
     def is_locked(self):

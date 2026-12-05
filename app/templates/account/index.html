@@ -10,6 +10,20 @@
 
 <div class="row g-4">
 
+  {% if current_user.is_sso %}
+  <div class="col-12">
+    <div class="alert alert-info d-flex align-items-start gap-2 mb-0">
+      <i class="bi bi-shield-lock-fill flex-shrink-0 mt-1"></i>
+      <div>
+        This account is linked to <strong>{{ oidc_provider_name }}</strong>.
+        Sign-in with single sign-on uses the provider's own multi-factor settings.
+        {% if not current_user.has_password %}It has no local password.{% endif %}
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  {% if current_user.has_password %}
   <!-- Change password -->
   <div class="col-lg-6">
     <div class="card h-100">
@@ -81,6 +95,7 @@
       </div>
     </div>
   </div>
+  {% endif %}
 
 </div>
 
